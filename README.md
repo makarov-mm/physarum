@@ -33,8 +33,10 @@ you fly through a glowing 3D network, not a flat slice.
 - **Points mode** — a fallback/compare view that draws the agents themselves as
   additive sprites.
 - **Built for scale** — the field update and agent step run across all cores
-  with a hand-rolled `std::thread` pool. The grid is toroidal, so networks wrap
-  seamlessly and fill space.
+  with a hand-rolled `std::thread` pool; every few steps the agents are sorted by
+  position so the sensing stays cache-friendly. The result doesn't depend on the
+  number of threads. The grid is toroidal, so networks wrap seamlessly and fill
+  space.
 - **On-screen HUD** — live FPS, current settings, and the key legend, drawn with
   an embedded bitmap font (no GDI, no external font files).
 - **Zero dependencies** — links only `opengl32`, `gdi32`, `user32` from the
@@ -42,26 +44,18 @@ you fly through a glowing 3D network, not a flat slice.
 
 ## Build & run
 
-1. Open `PhysarumViewer.sln` in **Visual Studio 2022**.
+1. Open `PhysarumViewer.slnx` in **Visual Studio 2026**.
 2. Select **Release | x64**.
-3. Make sure **PhysarumViewer** is the startup project (it is by default), then
-   run with **Ctrl+F5** (Release — Debug is far too slow for ~1.2M agents plus a
+3. Run with **Ctrl+F5** (Release — Debug is far too slow for ~1.2M agents plus a
    per-frame volume ray-march).
 
-The solution holds two projects:
-
-- **PhysarumViewer** — the interactive Win32/OpenGL viewer (this is what you run).
-- **PhysarumVerify** — a small console app that runs the headless core checks
-  described under [Verification](#verification). Right-click it → *Set as Startup
-  Project* to run those instead, or use `build_verify.bat` (see below).
-
 Run the viewer on a machine with real GPU drivers (OpenGL 3.3+); it will not work
-over Remote Desktop. If Visual Studio reports the **v143** toolset is missing,
-right-click the solution → *Retarget solution* and pick your installed toolset.
+over Remote Desktop. With Visual Studio 2022, right-click the solution →
+*Retarget solution* to use its **v143** toolset.
 
 There is no CMake build here; the viewer is Windows-only by design (native
-Win32 windowing + WGL context). The core itself is plain C++20 and also compiles
-on Linux/macOS — see the build line in [Verification](#verification).
+Win32 windowing + WGL context). The simulation core (`physarum`, `field3d`,
+`thread_pool`) is plain standard C++ and also compiles on Linux/macOS.
 
 ## Controls
 
@@ -72,7 +66,7 @@ on Linux/macOS — see the build line in [Verification](#verification).
 | `V` / `P` | Volume / points mode |
 | `L` | Shading on / off (volume) |
 | `[` / `]` | Exposure (volume) |
-| `-` / `=` | Ray steps — quality vs. speed (volume) |
+| `-` / `=` (or `+`) | Ray steps — quality vs. speed (volume) |
 | `Space` | Pause / resume |
 | `Up` / `Down` | Simulation speed (substeps per frame) |
 | `H` | Hide / show the on-screen UI (clean view for screenshots) |
@@ -96,11 +90,11 @@ Each agent has a position and a heading in continuous 3D space. Every step it:
 3. **Moves** forward and wraps around the toroidal domain.
 4. **Deposits** a fixed amount of trail at its new position.
 
-After every agent has moved, the whole field is **diffused** (a separable
-binomial blur) and **decayed** (multiplied by a factor < 1). Diffusion spreads
-the scent so trails attract nearby agents; decay keeps strong, well-travelled
-paths and lets unused ones fade. That feedback loop is the entire mechanism —
-the optimal-looking network is emergent.
+After every agent has moved, the deposits are added and the whole field is
+**diffused** (a separable binomial blur) and **decayed** (multiplied by a
+factor < 1). Diffusion spreads the scent so trails attract nearby agents; decay
+keeps strong, well-travelled paths and lets unused ones fade. That feedback loop
+is the entire mechanism — the optimal-looking network is emergent.
 
 A note from building this: seeding the agents in a shell collapses everything to
 a blob. Seeding them **uniformly through the volume** is what produces the
@@ -108,52 +102,15 @@ space-filling vein network.
 
 ### Rendering
 
-The trail field is a `G³` scalar grid (default 128³). Each frame it's pushed to
-a single-channel 3D texture and the viewer draws one fullscreen triangle; the
-fragment shader reconstructs a camera ray per pixel, intersects it with the
-domain box (slab test), and marches front-to-back accumulating colour and
-opacity. Density drives a teal→cyan→white transfer function. Where the field is
-dense enough, a central-difference gradient gives a surface normal and the
-sample is lit (diffuse + rim), so the veins look like glossy tubes instead of
-flat fog. Exposure auto-scales to the current field maximum.
-
-## Verification
-
-Because the renderer can't be unit-tested, the simulation core is validated
-headless (`src/verify.cpp`): it tracks the field mean (must stay stable — the
-network neither dies nor blows up), the coefficient of variation (rises as
-structure forms), and the fraction of "hot" cells (sparse veins). During
-development the 3D field was also projected to 2D (maximum-intensity
-projection) to confirm visually that a connected network forms rather than a
-blob.
-
-**Run it** with either:
-
-- Visual Studio — set **PhysarumVerify** as the startup project and press
-  **Ctrl+F5**; or
-- `build_verify.bat` from any command prompt (it finds the MSVC toolchain
-  itself); or
-- directly on any platform, since the core has no Windows dependencies:
-
-  ```
-  g++ -std=c++20 -O2 -pthread -Isrc src/verify.cpp src/physarum.cpp -o verify
-  ```
-
-A representative run (80³ grid, 400k agents):
-
-```
-    step   field mean   max     CV (structure)   hot%
-      50      34.98      785.6     1.57           8.4
-     100      35.16     1232.1     2.42           8.6
-     150      35.16     1711.1     3.03           8.1
-     200      35.16     2706.3     3.63           7.3
-     250      35.16     3504.1     4.27           6.6
-```
-
-The field mean holds flat (deposit balances decay — the network is in steady
-state), the CV climbs as veins sharpen against empty space, and only a single-
-digit percentage of cells stay "hot": a thin reticulated network, exactly what
-the model should produce.
+The trail field is a `G³` scalar grid (default 128³). Whenever it changes it's
+pushed to a single-channel, repeating 3D texture, and the viewer draws one
+fullscreen triangle; the fragment shader reconstructs a camera ray per pixel,
+intersects it with the domain box (slab test), and marches front-to-back
+accumulating colour and opacity. Density drives a teal→cyan→white transfer
+function. Where the field is dense enough, a central-difference gradient gives a
+surface normal and the sample is lit (diffuse + rim), so the veins look like
+glossy tubes instead of flat fog. Exposure auto-scales to the current field
+maximum.
 
 ## Tuning
 
@@ -161,7 +118,7 @@ The behaviour lives in `PhysarumParams` (`src/physarum.hpp`):
 
 | Field | Meaning |
 | --- | --- |
-| `grid`, `agents` | Field resolution and agent count |
+| `grid`, `agents` | Field resolution (128) and agent count (1.2M) |
 | `sensorAngle`, `sensorDist` | How wide and how far ahead agents look |
 | `turnRate` | How hard they steer toward the trail |
 | `stepSize` | Move distance per step |
@@ -171,27 +128,28 @@ The behaviour lives in `PhysarumParams` (`src/physarum.hpp`):
 ## Project layout
 
 ```
-PhysarumViewer.sln       VS 2022 solution (both projects below)
-PhysarumViewer.vcxproj   the interactive viewer
-PhysarumVerify.vcxproj   the headless core check
-build_verify.bat         build + run the core check without the IDE
+PhysarumViewer.slnx      VS 2026 solution
+PhysarumViewer.vcxproj   the viewer
 src/
-  vec3.hpp         3D vector maths
-  mat4.hpp         matrices + orbit camera
-  field3d.hpp      toroidal trail field (sample, deposit, diffuse+decay)
-  physarum.hpp/.cpp agents: sense / steer / move / deposit, multi-threaded
-  viewer_win32.cpp native Win32 + WGL viewer (volume ray-march, points, HUD)
-  font_atlas.hpp   embedded bitmap font for the HUD
-  verify.cpp       headless structure checks
+  vec3.hpp             3D vector maths
+  mat4.hpp             matrices + orbit camera
+  thread_pool.hpp      worker threads for the parallel loops
+  field3d.hpp/.cpp     toroidal trail field (sample, deposit, diffuse+decay)
+  physarum.hpp/.cpp    agents: sense / steer / move / deposit, multi-threaded
+  gl_api.hpp/.cpp      the OpenGL 3.3 functions, loaded at run time
+  renderer.hpp/.cpp    volume ray-march, points, HUD
+  viewer_win32.cpp     native Win32 + WGL window, input and main loop
+  font_atlas.hpp       embedded bitmap font for the HUD
 ```
 
 ## Technical notes
 
-- **Native Win32 + WGL** — the window, input loop and GL context are all set up
-  by hand; there is no GLFW/GLAD/GLEW. Modern GL functions are loaded at runtime
-  via `wglGetProcAddress`.
-- **C++20**, no third-party dependencies.
+- **Native Win32 + WGL** — the window, input loop and an OpenGL 3.3 core profile
+  context are all set up by hand; there is no GLFW/GLAD/GLEW. GL functions are
+  loaded at runtime via `wglGetProcAddress`.
+- **C++23** (`/std:c++latest`), no third-party dependencies.
 - The work scales across cores with a hand-rolled thread pool.
+- Per-monitor DPI aware: the window and the HUD follow the display scale.
 
 ## License
 

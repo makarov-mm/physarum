@@ -1,88 +1,65 @@
 #pragma once
+#include "thread_pool.hpp"
 #include "vec3.hpp"
-#include <vector>
-#include <cmath>
 
-// 3D scalar trail field on a periodic (toroidal) grid of size G^3.
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+// A scalar trail field on a periodic (toroidal) G x G x G grid. Cell (x, y, z) sits at
+// those integer coordinates; values are stored x fastest, then y, then z.
 class Field3D {
 public:
-    explicit Field3D(int g) : g_(g), data_(static_cast<size_t>(g) * g * g, 0.0f),
-                              tmp_(static_cast<size_t>(g) * g * g, 0.0f) {}
+    explicit Field3D(int size);
 
-    int size() const { return g_; }
-    const std::vector<float>& data() const { return data_; }
+    int size() const { return size_; }
+    std::span<const float> values() const { return values_; }
+    float peak() const { return peak_; }   // the largest value, as of the last update
 
-    static int wrap(int i, int g) { i %= g; return i < 0 ? i + g : i; }
+    void clear();
 
-    inline size_t idx(int x, int y, int z) const {
-        return (static_cast<size_t>(wrap(z, g_)) * g_ + wrap(y, g_)) * g_ + wrap(x, g_);
-    }
-
-    // Trilinear sample at continuous grid coords (wraps).
+    // Trilinear interpolation, repeating the grid; p may lie up to one period outside it.
     float sample(const Vec3& p) const {
-        float fx = std::floor(p.x), fy = std::floor(p.y), fz = std::floor(p.z);
-        int x0 = (int)fx, y0 = (int)fy, z0 = (int)fz;
-        float tx = p.x - fx, ty = p.y - fy, tz = p.z - fz;
-        auto at = [&](int dx, int dy, int dz) { return data_[idx(x0 + dx, y0 + dy, z0 + dz)]; };
-        float c00 = at(0,0,0)*(1-tx) + at(1,0,0)*tx;
-        float c10 = at(0,1,0)*(1-tx) + at(1,1,0)*tx;
-        float c01 = at(0,0,1)*(1-tx) + at(1,0,1)*tx;
-        float c11 = at(0,1,1)*(1-tx) + at(1,1,1)*tx;
-        float c0 = c00*(1-ty) + c10*ty;
-        float c1 = c01*(1-ty) + c11*ty;
-        return c0*(1-tz) + c1*tz;
-    }
-
-    void deposit(const Vec3& p, float amount) {
-        int x = wrap((int)std::lround(p.x), g_);
-        int y = wrap((int)std::lround(p.y), g_);
-        int z = wrap((int)std::lround(p.z), g_);
-        data_[(static_cast<size_t>(z) * g_ + y) * g_ + x] += amount;
-    }
-
-    // Separable binomial blur (0.25, 0.5, 0.25) along each axis, then *decay.
-    // `pf` is a parallel-for: pf(n, fn).
-    template <class ParallelFor>
-    void diffuseDecay(float decay, ParallelFor&& pf) {
-        const int g = g_;
-        auto blurX = [&](const std::vector<float>& in, std::vector<float>& out) {
-            pf(g * g, [&](int row) {
-                int y = row % g, z = row / g;
-                size_t base = (static_cast<size_t>(z) * g + y) * g;
-                for (int x = 0; x < g; ++x) {
-                    float l = in[base + wrap(x - 1, g)];
-                    float c = in[base + x];
-                    float r = in[base + wrap(x + 1, g)];
-                    out[base + x] = 0.25f * l + 0.5f * c + 0.25f * r;
-                }
-            });
+        const float fx = std::floor(p.x), fy = std::floor(p.y), fz = std::floor(p.z);
+        const float tx = p.x - fx, ty = p.y - fy, tz = p.z - fz;
+        const int x0 = wrap(static_cast<int>(fx)), y0 = wrap(static_cast<int>(fy)), z0 = wrap(static_cast<int>(fz));
+        const int x1 = next(x0), y1 = next(y0), z1 = next(z0);
+        auto alongX = [&](int y, int z) {
+            const float* row = &values_[index(0, y, z)];
+            return row[x0] * (1 - tx) + row[x1] * tx;
         };
-        // X
-        blurX(data_, tmp_);
-        // Y (gather along y)
-        pf(g * g, [&](int col) {
-            int x = col % g, z = col / g;
-            for (int y = 0; y < g; ++y) {
-                float l = tmp_[(static_cast<size_t>(z) * g + wrap(y - 1, g)) * g + x];
-                float c = tmp_[(static_cast<size_t>(z) * g + y) * g + x];
-                float r = tmp_[(static_cast<size_t>(z) * g + wrap(y + 1, g)) * g + x];
-                data_[(static_cast<size_t>(z) * g + y) * g + x] = 0.25f * l + 0.5f * c + 0.25f * r;
-            }
-        });
-        // Z (gather along z), fold in decay here
-        pf(g * g, [&](int col) {
-            int x = col % g, y = col / g;
-            for (int z = 0; z < g; ++z) {
-                float l = data_[(static_cast<size_t>(wrap(z - 1, g)) * g + y) * g + x];
-                float c = data_[(static_cast<size_t>(z) * g + y) * g + x];
-                float r = data_[(static_cast<size_t>(wrap(z + 1, g)) * g + y) * g + x];
-                tmp_[(static_cast<size_t>(z) * g + y) * g + x] = (0.25f * l + 0.5f * c + 0.25f * r) * decay;
-            }
-        });
-        data_.swap(tmp_);
+        const float c0 = alongX(y0, z0) * (1 - ty) + alongX(y1, z0) * ty;
+        const float c1 = alongX(y0, z1) * (1 - ty) + alongX(y1, z1) * ty;
+        return c0 * (1 - tz) + c1 * tz;
     }
+
+    // Counts one deposit in the cell nearest to p, which must lie in [0, size] on every
+    // axis. Safe to call from several threads at once, while others sample.
+    void addDeposit(const Vec3& p) {
+        auto nearest = [this](float c) {
+            const int i = static_cast<int>(c + 0.5f);
+            return i == size_ ? 0 : i;
+        };
+        std::atomic_ref<std::uint32_t>(deposits_[index(nearest(p.x), nearest(p.y), nearest(p.z))])
+            .fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Adds `amount` per counted deposit, blurs along every axis with the binomial kernel
+    // (1/4, 1/2, 1/4), multiplies by `decay` and updates peak().
+    void update(float amount, float decay, ThreadPool& pool);
 
 private:
-    int g_;
-    std::vector<float> data_, tmp_;
+    std::size_t index(int x, int y, int z) const {
+        return (static_cast<std::size_t>(z) * size_ + y) * size_ + x;
+    }
+    int wrap(int i) const { return i < 0 ? i + size_ : i >= size_ ? i - size_ : i; }
+    int next(int i) const { return i + 1 == size_ ? 0 : i + 1; }
+
+    int size_;
+    std::vector<float> values_, scratch_;
+    std::vector<std::uint32_t> deposits_;   // per cell, since the last update
+    float peak_ = 0;
 };
