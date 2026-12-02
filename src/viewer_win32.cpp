@@ -92,7 +92,7 @@ private:
                                   WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
         if (const HGLRC legacy = wglCreateContext(dc_)) {
             if (wglMakeCurrent(dc_, legacy)) {
-                if (const auto createContext = std::bit_cast<CreateContextAttribsARB>(wglGetProcAddress("wglCreateContextAttribsARB")))
+                if (const auto createContext = std::bit_cast<CreateContextAttribsARB>(getProcAddress("wglCreateContextAttribsARB")))
                     context_ = createContext(dc_, nullptr, attributes);
                 wglMakeCurrent(nullptr, nullptr);
             }
@@ -104,7 +104,7 @@ private:
 
         if (const char* missing = gl::load(getProcAddress))
             throw std::runtime_error(std::format("The graphics driver lacks {}.", missing));
-        if (const auto swapInterval = std::bit_cast<SwapIntervalEXT>(wglGetProcAddress("wglSwapIntervalEXT")))
+        if (const auto swapInterval = std::bit_cast<SwapIntervalEXT>(getProcAddress("wglSwapIntervalEXT")))
             swapInterval(1);
     }
 
